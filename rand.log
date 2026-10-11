@@ -1,0 +1,8 @@
+[Host] Starting 3x fetch from https://aisenseapi.com/services/v1/random_number/1/100
+[1/3 22:00:21] Random: 58
+  raw: {"random_number":58,"range":{"from":1,"to":100}}
+[2/3 22:00:31] Random: 74
+  raw: {"random_number":74,"range":{"from":1,"to":100}}
+[3/3 22:00:42] Random: 39
+  raw: {"random_number":39,"range":{"from":1,"to":100}}
+Done 3 iterations. Log: ./rand.log

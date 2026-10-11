@@ -1,0 +1,12 @@
+builddir/
+builddir_*/
+build/
+*.o
+*.a
+*.so
+cache/
+kindle-sdk/
+koxtoolchain/
+*.bin
+*.img
+*.img.gz
