@@ -13,6 +13,8 @@
 
 static const int kBorder = 40;
 static const int kTextWidth = 1648 - 2 * kBorder;
+static const int kSplitGap = 60;
+static const int kHalfWidth = (kTextWidth - kSplitGap) / 2;
 static const int kMinute = 60;         // seconds
 static const int kAlertSeconds = 60;   // how long the front light keeps pulsing
 static const int kFlashSeconds = 20;   // how long the screen keeps flashing
@@ -32,6 +34,7 @@ struct Setting {
 enum {
     TIME_FORMAT, SECONDS, WEEKDAY, DATE_FORMAT, WEEK_START,
     FOCUS, SHORT_BREAK, LONG_BREAK, ROUNDS,
+    SPLIT_VIEW,  // changed by the button on the clock, not on the settings page
     SETTING_COUNT
 };
 
@@ -47,6 +50,7 @@ static Setting settings[SETTING_COUNT] = {
     {"short_break", "Short break", {"3 min", "5 min", "10 min"}, 1, nullptr},
     {"long_break", "Long break", {"10 min", "15 min", "20 min", "30 min"}, 1, nullptr},
     {"rounds", "Rounds", {"2", "3", "4", "5", "6"}, 2, nullptr},
+    {"split_view", "", {"Off", "On"}, 0, nullptr},
 };
 
 // Same order as the options above
@@ -139,7 +143,11 @@ static void add_button(GtkWidget *row, GtkWidget *button) {
 
 // ---------------------------------------------------------------- pages
 
-enum { PAGE_CLOCK, PAGE_CALENDAR, PAGE_POMODORO, PAGE_STOPWATCH, PAGE_SETTINGS, PAGE_ALERT };
+enum {
+    PAGE_CLOCK, PAGE_CALENDAR, PAGE_POMODORO, PAGE_STOPWATCH, PAGE_SETTINGS,
+    NAV_PAGES,  // the pages above have a button in the navigation bar
+    PAGE_SPLIT = NAV_PAGES, PAGE_ALERT
+};
 
 static const char *const kPageNames[] = {"Clock", "Calendar", "Pomodoro", "Stopwatch", "Settings"};
 
@@ -148,20 +156,23 @@ static const int kNavTextSize = 40;
 static GtkWidget *window = nullptr;
 static GtkWidget *pages = nullptr;
 static GtkWidget *nav = nullptr;
-static GtkWidget *nav_buttons[PAGE_ALERT];
+static GtkWidget *nav_buttons[NAV_PAGES];
 
+static void update_clock();
 static void update_timers();
 static void open_calendar();
 
 static void show_page(int page) {
-    gtk_notebook_set_current_page(GTK_NOTEBOOK(pages), page);
+    bool split = page == PAGE_CLOCK && settings[SPLIT_VIEW].value == 1;
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(pages), split ? PAGE_SPLIT : page);
     if (page == PAGE_ALERT) {
         gtk_widget_hide(nav);
         return;
     }
     gtk_widget_show(nav);
-    for (int i = 0; i < PAGE_ALERT; i++)
+    for (int i = 0; i < NAV_PAGES; i++)
         set_button_text(nav_buttons[i], kPageNames[i], i == page ? "Sans Bold" : "Sans", kNavTextSize);
+    update_clock();
     update_timers();
 }
 
@@ -175,15 +186,16 @@ static void on_nav_clicked(GtkWidget *, gpointer page) {
 
 static GtkWidget *time_label = nullptr;
 static GtkWidget *date_label = nullptr;
+static GtkWidget *split_time_label = nullptr;
+static GtkWidget *split_weekday_label = nullptr;
+static GtkWidget *split_date_label = nullptr;
 
 static std::string format_time(const char *format, const tm &t) {
     char buf[64];
     return std::string(buf, strftime(buf, sizeof(buf), format, &t));
 }
 
-static void update_clock() {
-    time_t now = time(nullptr);
-    tm t = *localtime(&now);
+static void show_time(GtkWidget *label, const tm &t, int width, int max_px, int ampm_px) {
     bool twelve_hour = settings[TIME_FORMAT].value == 1;
     bool seconds = settings[SECONDS].value == 1;
 
@@ -191,17 +203,44 @@ static void update_clock() {
     if (seconds)
         format += ":%S";
     // Fitted to the widest possible time, so the size does not change through the day
-    int px = fit(time_label, seconds ? "00:00:00" : "00:00", 600, "Sans Bold", kTextWidth - (twelve_hour ? 240 : 0));
+    int px = fit(label, seconds ? "00:00:00" : "00:00", max_px, "Sans Bold", width - (twelve_hour ? 2 * ampm_px : 0));
     std::string markup = sized(format_time(format.c_str(), t), px, "Sans Bold");
     if (twelve_hour)
-        markup += sized(t.tm_hour < 12 ? " AM" : " PM", 120);
-    set_markup(time_label, markup);
+        markup += sized(t.tm_hour < 12 ? " AM" : " PM", ampm_px);
+    set_markup(label, markup);
+}
 
-    std::string date = format_time(kWeekdayFormats[settings[WEEKDAY].value], t);
-    if (!date.empty())
-        date += ", ";
-    date += format_time(kDateFormats[settings[DATE_FORMAT].value], t);
-    set_markup(date_label, sized(date, fit(date_label, date, 130)));
+// Only touches the view on screen; show_page() brings the other one up to date.
+static void update_clock() {
+    time_t now = time(nullptr);
+    tm t = *localtime(&now);
+    std::string weekday = format_time(kWeekdayFormats[settings[WEEKDAY].value], t);
+    std::string date = format_time(kDateFormats[settings[DATE_FORMAT].value], t);
+
+    int page = gtk_notebook_get_current_page(GTK_NOTEBOOK(pages));
+    if (page == PAGE_CLOCK) {
+        show_time(time_label, t, kTextWidth, 600, 120);
+        std::string line = weekday.empty() ? date : weekday + ", " + date;
+        set_markup(date_label, sized(line, fit(date_label, line, 130)));
+    } else if (page == PAGE_SPLIT) {
+        show_time(split_time_label, t, kHalfWidth, 600, 60);
+        set_markup(split_weekday_label, sized(weekday, fit(split_weekday_label, weekday, 110, "Sans", kHalfWidth)));
+        set_markup(split_date_label, sized(date, fit(split_date_label, date, 110, "Sans", kHalfWidth)));
+    }
+}
+
+static void on_split_clicked(GtkWidget *, gpointer) {
+    settings[SPLIT_VIEW].value = !settings[SPLIT_VIEW].value;
+    save_settings();
+    show_page(PAGE_CLOCK);
+}
+
+// Sits in the top right corner of both clock views.
+static GtkWidget *make_split_button(const char *text) {
+    GtkWidget *button = make_button(text, G_CALLBACK(on_split_clicked), nullptr);
+    set_button_text(button, text, "Sans", kNavTextSize);
+    gtk_widget_set_size_request(button, 180, 100);
+    return button;
 }
 
 static GtkWidget *make_clock_page() {
@@ -210,8 +249,14 @@ static GtkWidget *make_clock_page() {
     GtkWidget *face = gtk_vbox_new(FALSE, 0);
     gtk_box_pack_start(GTK_BOX(face), time_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(face), date_label, FALSE, FALSE, 0);
-    GtkWidget *page = gtk_vbox_new(FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(page), face, TRUE, FALSE, 0);  // centred vertically
+    // Both share one table cell: the button lies over the blank space above the digits
+    GtkWidget *centred = gtk_alignment_new(0.5f, 0.5f, 0, 0);
+    gtk_container_add(GTK_CONTAINER(centred), face);
+    GtkWidget *corner = gtk_alignment_new(1, 0, 0, 0);
+    gtk_container_add(GTK_CONTAINER(corner), make_split_button("Split"));
+    GtkWidget *page = gtk_table_new(1, 1, FALSE);
+    gtk_table_attach_defaults(GTK_TABLE(page), centred, 0, 1, 0, 1);
+    gtk_table_attach_defaults(GTK_TABLE(page), corner, 0, 1, 0, 1);
     return page;
 }
 
@@ -224,6 +269,14 @@ static const int kYearsPerPage = 20;
 
 enum { VIEW_DAYS, VIEW_MONTHS, VIEW_YEARS };
 
+struct MonthGrid {
+    int text_size;
+    GtkWidget *weekday_names[7];
+    GtkWidget *day_labels[42];
+};
+
+static MonthGrid calendar_grid = {68, {}, {}};
+static MonthGrid split_grid = {56, {}, {}};
 static int shown_month = 0;
 static int current_month = 0;
 static int first_listed_year = 0;
@@ -232,8 +285,7 @@ static GtkWidget *month_button = nullptr;
 static GtkWidget *year_button = nullptr;
 static GtkWidget *previous_button = nullptr;
 static GtkWidget *next_button = nullptr;
-static GtkWidget *weekday_names[7];
-static GtkWidget *day_labels[42];
+static GtkWidget *split_month_label = nullptr;
 static GtkWidget *month_choices[12];
 static GtkWidget *year_choices[kYearsPerPage];
 
@@ -242,6 +294,33 @@ static std::string month_name(int month) {
     t.tm_mday = 1;
     t.tm_mon = month;
     return format_time("%B", t);
+}
+
+static void fill_month(const MonthGrid &grid, int month, const tm &today) {
+    int week_start = settings[WEEK_START].value;  // 0 is Sunday, 1 is Monday
+    for (int i = 0; i < 7; i++) {
+        tm t = {};
+        t.tm_wday = (i + week_start) % 7;
+        set_markup(grid.weekday_names[i], sized(format_time("%a", t), grid.text_size * 7 / 10));
+    }
+
+    GDate date;
+    g_date_clear(&date, 1);
+    g_date_set_dmy(&date, 1, (GDateMonth)(month % 12 + 1), month / 12);
+    // Start on the week containing the 1st; g_date has Monday as 1, Sunday as 7
+    g_date_subtract_days(&date, (g_date_get_weekday(&date) - week_start) % 7);
+    for (GtkWidget *label : grid.day_labels) {
+        int day = g_date_get_day(&date);
+        bool in_month = g_date_get_month(&date) == month % 12 + 1;
+        std::string markup = sized(std::to_string(day), grid.text_size);
+        if (!in_month)
+            markup = "<span foreground=\"#999999\">" + markup + "</span>";
+        else if (month == current_month && day == today.tm_mday)
+            markup = "<span background=\"black\" foreground=\"white\">" +
+                     sized(" " + std::to_string(day) + " ", grid.text_size, "Sans Bold") + "</span>";
+        set_markup(label, markup);
+        g_date_add_days(&date, 1);
+    }
 }
 
 static void update_calendar() {
@@ -259,30 +338,9 @@ static void update_calendar() {
     set_button_text(month_button, month_name(month) + " \u25BE");
     set_button_text(year_button, std::to_string(year) + " \u25BE");
 
-    int week_start = settings[WEEK_START].value;  // 0 is Sunday, 1 is Monday
-    for (int i = 0; i < 7; i++) {
-        tm t = {};
-        t.tm_wday = (i + week_start) % 7;
-        set_markup(weekday_names[i], sized(format_time("%a", t), 48));
-    }
-
-    GDate date;
-    g_date_clear(&date, 1);
-    g_date_set_dmy(&date, 1, (GDateMonth)(month + 1), year);
-    // Start on the week containing the 1st; g_date has Monday as 1, Sunday as 7
-    g_date_subtract_days(&date, (g_date_get_weekday(&date) - week_start) % 7);
-    for (GtkWidget *label : day_labels) {
-        int day = g_date_get_day(&date);
-        bool in_month = g_date_get_month(&date) == month + 1;
-        std::string markup = sized(std::to_string(day), 68);
-        if (!in_month)
-            markup = "<span foreground=\"#999999\">" + markup + "</span>";
-        else if (shown_month == current_month && day == today.tm_mday)
-            markup = "<span background=\"black\" foreground=\"white\">" +
-                     sized(" " + std::to_string(day) + " ", 68, "Sans Bold") + "</span>";
-        set_markup(label, markup);
-        g_date_add_days(&date, 1);
-    }
+    fill_month(calendar_grid, shown_month, today);
+    fill_month(split_grid, current_month, today);
+    set_markup(split_month_label, sized(month_name(current_month % 12) + " " + std::to_string(current_month / 12), 60));
 
     for (int i = 0; i < 12; i++)
         set_button_text(month_choices[i], month_name(i), i == month ? "Sans Bold" : "Sans");
@@ -353,22 +411,25 @@ static GtkWidget *make_choices(GtkWidget **buttons, int count, int columns, GCal
     return table;
 }
 
-static GtkWidget *make_calendar_page() {
+static GtkWidget *make_month_grid(MonthGrid &grid) {
     GtkWidget *days = gtk_table_new(7, 7, TRUE);
     for (int i = 0; i < 7; i++) {
-        weekday_names[i] = gtk_label_new(nullptr);
-        gtk_table_attach_defaults(GTK_TABLE(days), weekday_names[i], i, i + 1, 0, 1);
+        grid.weekday_names[i] = gtk_label_new(nullptr);
+        gtk_table_attach_defaults(GTK_TABLE(days), grid.weekday_names[i], i, i + 1, 0, 1);
     }
     for (int i = 0; i < 42; i++) {
-        day_labels[i] = gtk_label_new(nullptr);
-        gtk_table_attach_defaults(GTK_TABLE(days), day_labels[i], i % 7, i % 7 + 1, i / 7 + 1, i / 7 + 2);
+        grid.day_labels[i] = gtk_label_new(nullptr);
+        gtk_table_attach_defaults(GTK_TABLE(days), grid.day_labels[i], i % 7, i % 7 + 1, i / 7 + 1, i / 7 + 2);
     }
+    return days;
+}
 
+static GtkWidget *make_calendar_page() {
     calendar_views = gtk_notebook_new();
     gtk_notebook_set_show_tabs(GTK_NOTEBOOK(calendar_views), FALSE);
     gtk_notebook_set_show_border(GTK_NOTEBOOK(calendar_views), FALSE);
     // Same order as the VIEW_ values
-    for (GtkWidget *view : {days, make_choices(month_choices, 12, 3, G_CALLBACK(on_month_chosen)),
+    for (GtkWidget *view : {make_month_grid(calendar_grid), make_choices(month_choices, 12, 3, G_CALLBACK(on_month_chosen)),
                             make_choices(year_choices, kYearsPerPage, 5, G_CALLBACK(on_year_chosen))})
         gtk_notebook_append_page(GTK_NOTEBOOK(calendar_views), view, nullptr);
 
@@ -388,6 +449,31 @@ static GtkWidget *make_calendar_page() {
     gtk_box_pack_start(GTK_BOX(page), previous_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(page), middle, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(page), next_button, FALSE, FALSE, 0);
+    return page;
+}
+
+// Time and date on the left half, this month on the right half
+static GtkWidget *make_split_page() {
+    split_time_label = gtk_label_new(nullptr);
+    split_weekday_label = gtk_label_new(nullptr);
+    split_date_label = gtk_label_new(nullptr);
+    GtkWidget *face = gtk_vbox_new(FALSE, 0);
+    for (GtkWidget *label : {split_time_label, split_weekday_label, split_date_label})
+        gtk_box_pack_start(GTK_BOX(face), label, FALSE, FALSE, 0);
+    GtkWidget *left = gtk_vbox_new(FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(left), face, TRUE, FALSE, 0);  // centred vertically
+
+    split_month_label = gtk_label_new(nullptr);
+    GtkWidget *heading = gtk_hbox_new(FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(heading), split_month_label, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(heading), make_split_button("Full"), FALSE, FALSE, 0);
+    GtkWidget *right = gtk_vbox_new(FALSE, 10);
+    gtk_box_pack_start(GTK_BOX(right), heading, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(right), make_month_grid(split_grid), TRUE, TRUE, 0);
+
+    GtkWidget *page = gtk_hbox_new(TRUE, kSplitGap);
+    gtk_box_pack_start(GTK_BOX(page), left, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(page), right, TRUE, TRUE, 0);
     return page;
 }
 
@@ -698,11 +784,12 @@ int main(int argc, char *argv[]) {
     gtk_notebook_set_show_border(GTK_NOTEBOOK(pages), FALSE);
     // Same order as the PAGE_ values
     for (GtkWidget *page : {make_clock_page(), make_calendar_page(), make_timer_page(pomodoro),
-                            make_timer_page(stopwatch), make_settings_page(), make_alert_page()})
+                            make_timer_page(stopwatch), make_settings_page(), make_split_page(),
+                            make_alert_page()})
         gtk_notebook_append_page(GTK_NOTEBOOK(pages), page, nullptr);
 
     nav = gtk_hbox_new(TRUE, 10);
-    for (int i = 0; i < PAGE_ALERT; i++) {
+    for (int i = 0; i < NAV_PAGES; i++) {
         nav_buttons[i] = make_button(kPageNames[i], G_CALLBACK(on_nav_clicked), GINT_TO_POINTER(i));
         add_button(nav, nav_buttons[i]);
     }
