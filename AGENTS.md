@@ -48,7 +48,7 @@ should end with `Exit code: 0`.
 | `calculator-sdk/` | **Current calculator.** All code is in `src/main.cpp`. Supports `+ - = C Exit` |
 | `kindle-calculator/` | Older version, same code without the `Exit` button. Never built for the Kindle |
 | `kindle-quotes/` | GTK app; fetches a quote by running `curl` |
-| `kindle-clock/` | GTK desk clock with Pomodoro timer and stopwatch, meant to stay on. Laid out for the Kindle held sideways, right side down |
+| `kindle-clock/` | GTK desk clock with month calendar, Pomodoro timer and stopwatch, meant to stay on. Laid out for the Kindle held sideways, right side down |
 | `koreader-calculator/` | KOReader plugin in Lua |
 | `helloworld/`, `gtk-helloworld/` | Minimal samples |
 | `standalone-calculator/`, `toolchain/` | Empty and untracked, though `docs/README.md` mentions the first |
