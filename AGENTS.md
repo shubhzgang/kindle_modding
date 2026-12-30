@@ -34,7 +34,7 @@ should end with `Exit code: 0`.
 | `calculator-sdk` | The live calculator. Identical to `calculator-sdk/builddir-kindlehf/calculator-sdk` |
 | `documents/calc-sdk.sh` | Its launcher. Identical to `calc-sdk.sh` in the repo root |
 | `kindle-quotes`, `documents/quotes.sh`, `quotes.log` | Daily quote app, same launch pattern. Binary matches the local build, launcher matches `quotes.sh` in the repo root |
-| `kindle-clock`, `documents/clock.sh`, `clock.log`, `kindle-clock.conf`, `pomodoro-stats.csv` | Clock app, same launch pattern. The `.conf` holds its saved settings, the `.csv` the user's Pomodoro history: do not overwrite or delete it |
+| `kindle-clock`, `documents/clock.sh`, `clock.log`, `kindle-clock.conf`, `pomodoro-stats.csv`, `habits.csv`, `habit-log.csv` | Clock app, same launch pattern. The `.conf` holds its saved settings, the `.csv` files the user's Pomodoro history and habits: do not overwrite or delete them. In `habit-log.csv` the last line for a habit and day counts |
 | `koreader/plugins/calculator.koplugin/` | KOReader version. Identical to `koreader-calculator/` |
 | `kindle-helloworld`, `random_number_display.sh` | Early tests |
 | `documents/calculator-sdk.elf`, `documents/helloworld.elf` | Unused copies of the binaries |
@@ -48,7 +48,7 @@ should end with `Exit code: 0`.
 | `calculator-sdk/` | **Current calculator.** All code is in `src/main.cpp`. Supports `+ - = C Exit` |
 | `kindle-calculator/` | Older version, same code without the `Exit` button. Never built for the Kindle |
 | `kindle-quotes/` | GTK app; fetches a quote by running `curl` |
-| `kindle-clock/` | GTK desk clock with month calendar, Pomodoro timer and stopwatch, meant to stay on. Laid out for the Kindle held sideways, right side down |
+| `kindle-clock/` | GTK desk clock with month calendar, habit tracker, Pomodoro timer and stopwatch, meant to stay on. Laid out for the Kindle held sideways, right side down |
 | `koreader-calculator/` | KOReader plugin in Lua |
 | `helloworld/`, `gtk-helloworld/` | Minimal samples |
 | `standalone-calculator/`, `toolchain/` | Empty and untracked, though `docs/README.md` mentions the first |
@@ -109,6 +109,7 @@ Settings are in `usbnetlite/etc/config` on the Kindle; it holds a password, so d
   `lab126_orientation.lua` suggest the reverse). Without `O` an app is portrait only.
 - Front light: `lipc-get-prop` / `lipc-set-prop -i` on `com.lab126.powerd`, properties `flIntensity`,
   `flMaxIntensity` and `flAuto`. The clock's alert changes it and then restores it.
+- The user's habit names are private. They live only in `habits.csv` on the Kindle; keep them out of the repo.
 - To preview without the device: `kindle-sdk/cache/*/firmware_1/rootfs.img` is a full Kindle 5.16.3
   filesystem. Extract it with `debugfs rdump`, unsquash `usr/java/lib/fonts.sqsh` to
   `usr/java/lib/fonts`, then chroot into it with a static `qemu-arm` under Xvfb at 1236x1648

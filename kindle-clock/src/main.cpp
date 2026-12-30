@@ -3,12 +3,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Usage: kindle-clock [settings-file]
-// Pomodoro statistics are kept in pomodoro-stats.csv next to the settings file.
+// Kept next to the settings file: pomodoro-stats.csv (Pomodoro history), habits.csv (the list of
+// habits) and habit-log.csv (what was entered for them).
 //
 // The Kindle has GTK 2.20 and glib 2.29, which are older than the SDK headers claim.
 // Sizes are in pixels, for the Paperwhite's screen held sideways (1648x1236).
@@ -95,6 +99,50 @@ static void save_settings() {
     g_key_file_free(file);
 }
 
+// ---------------------------------------------------------------- history files
+
+static std::string data_path(const char *name) {
+    gchar *directory = g_path_get_dirname(settings_path);
+    std::string path = std::string(directory) + "/" + name;
+    g_free(directory);
+    return path;
+}
+
+// A CSV file that only ever gets lines added, so that a failure cannot lose earlier ones.
+struct Journal {
+    const char *name;
+    const char *heading;
+    // Lines not written yet. Writing can fail, e.g. while the Kindle is connected as a USB drive,
+    // so they are kept here and tried again with the next one.
+    std::string unsaved;
+};
+
+static std::string read_journal(const Journal &journal) {
+    std::string lines;
+    gchar *saved = nullptr;
+    if (g_file_get_contents(data_path(journal.name).c_str(), &saved, nullptr, nullptr))
+        lines = saved;
+    g_free(saved);
+    return lines + journal.unsaved;
+}
+
+static void write_journal(Journal &journal) {
+    if (journal.unsaved.empty())
+        return;
+    std::string path = data_path(journal.name);
+    bool is_new = !g_file_test(path.c_str(), G_FILE_TEST_EXISTS);
+    FILE *file = fopen(path.c_str(), "a");
+    if (!file) {
+        g_printerr("Could not write to %s\n", path.c_str());
+        return;
+    }
+    if (is_new)
+        fputs(journal.heading, file);
+    fputs(journal.unsaved.c_str(), file);
+    if (fclose(file) == 0)
+        journal.unsaved.clear();
+}
+
 // ---------------------------------------------------------------- text and widgets
 
 static std::string sized(const std::string &text, int px, const char *font = "Sans") {
@@ -146,12 +194,12 @@ static void add_button(GtkWidget *row, GtkWidget *button) {
 // ---------------------------------------------------------------- pages
 
 enum {
-    PAGE_CLOCK, PAGE_CALENDAR, PAGE_POMODORO, PAGE_STOPWATCH, PAGE_SETTINGS,
+    PAGE_CLOCK, PAGE_CALENDAR, PAGE_HABITS, PAGE_POMODORO, PAGE_STOPWATCH, PAGE_SETTINGS,
     NAV_PAGES,  // the pages above have a button in the navigation bar
-    PAGE_SPLIT = NAV_PAGES, PAGE_STATS, PAGE_ALERT
+    PAGE_SPLIT = NAV_PAGES, PAGE_STATS, PAGE_HABIT_NUMBER, PAGE_HABIT_LIST, PAGE_HABIT_NAME, PAGE_ALERT
 };
 
-static const char *const kPageNames[] = {"Clock", "Calendar", "Pomodoro", "Stopwatch", "Settings"};
+static const char *const kPageNames[] = {"Clock", "Calendar", "Habits", "Pomodoro", "Stopwatch", "Settings"};
 
 static const int kNavTextSize = 40;
 
@@ -163,6 +211,7 @@ static GtkWidget *nav_buttons[NAV_PAGES];
 static void update_clock();
 static void update_timers();
 static void open_calendar();
+static void open_habits();
 
 static void show_page(int page) {
     bool split = page == PAGE_CLOCK && settings[SPLIT_VIEW].value == 1;
@@ -172,7 +221,9 @@ static void show_page(int page) {
         return;
     }
     gtk_widget_show(nav);
-    int current = page == PAGE_STATS ? PAGE_POMODORO : page;
+    int current = page == PAGE_STATS ? PAGE_POMODORO
+                  : page == PAGE_HABIT_NUMBER || page == PAGE_HABIT_LIST || page == PAGE_HABIT_NAME ? PAGE_HABITS
+                                                                                                    : page;
     for (int i = 0; i < NAV_PAGES; i++)
         set_button_text(nav_buttons[i], kPageNames[i], i == current ? "Sans Bold" : "Sans", kNavTextSize);
     update_clock();
@@ -182,6 +233,8 @@ static void show_page(int page) {
 static void on_nav_clicked(GtkWidget *, gpointer page) {
     if (GPOINTER_TO_INT(page) == PAGE_CALENDAR)
         open_calendar();
+    else if (GPOINTER_TO_INT(page) == PAGE_HABITS)
+        open_habits();
     show_page(GPOINTER_TO_INT(page));
 }
 
@@ -650,42 +703,43 @@ enum { STAT_COMPLETED, STAT_SKIPPED, STAT_FOCUS_TIME, STAT_BREAK_TIME, STAT_COUN
 
 static GtkWidget *stat_labels[STAT_COUNT][PERIOD_COUNT];
 
-// Lines not written yet. Writing can fail, e.g. while the Kindle is connected as a USB drive,
-// so they are kept here and tried again with the next one.
-static std::string unsaved_stats;
+static Journal stats_journal = {"pomodoro-stats.csv", "ended,phase,result,seconds\n", ""};
 
-static std::string stats_path() {
-    gchar *directory = g_path_get_dirname(settings_path);
-    std::string path = std::string(directory) + "/pomodoro-stats.csv";
-    g_free(directory);
-    return path;
-}
+struct Session {
+    int day;  // day it ended, as a g_date julian day
+    bool focus;
+    std::string result;
+    int seconds;
+};
 
-static void save_stats() {
-    std::string path = stats_path();
-    bool is_new = !g_file_test(path.c_str(), G_FILE_TEST_EXISTS);
-    FILE *file = fopen(path.c_str(), "a");
-    if (!file) {
-        g_printerr("Could not save statistics to %s\n", path.c_str());
-        return;
-    }
-    if (is_new)
-        fputs("ended,phase,result,seconds\n", file);
-    fputs(unsaved_stats.c_str(), file);
-    if (fclose(file) == 0)
-        unsaved_stats.clear();
-}
-
-// Call before the Pomodoro timer is reset. Does nothing if the phase was never started.
+// Call before the Pomodoro timer is reset. Records nothing if the phase was never started.
 static void record_session(const char *result) {
     int seconds = std::min((int)pomodoro.timer.elapsed(), phase_seconds);
     if (seconds > 0) {
         time_t now = time(nullptr);
-        unsaved_stats += format_time("%Y-%m-%d %H:%M", *localtime(&now)) + "," + settings[phase].key + "," +
-                         result + "," + std::to_string(seconds) + "\n";
+        stats_journal.unsaved += format_time("%Y-%m-%d %H:%M", *localtime(&now)) + "," + settings[phase].key + "," +
+                                 result + "," + std::to_string(seconds) + "\n";
     }
-    if (!unsaved_stats.empty())
-        save_stats();
+    write_journal(stats_journal);
+}
+
+static std::vector<Session> read_sessions() {
+    std::vector<Session> sessions;
+    gchar **lines = g_strsplit(read_journal(stats_journal).c_str(), "\n", -1);
+    for (gchar **line = lines; *line; line++) {
+        int year, month, day, seconds;
+        char phase_name[16], result[16];
+        if (sscanf(*line, "%d-%d-%d %*d:%*d,%15[^,],%15[^,],%d", &year, &month, &day, phase_name, result,
+                   &seconds) != 6 ||
+            !g_date_valid_dmy(day, (GDateMonth)month, year))
+            continue;  // the heading, or a damaged line
+        GDate date;
+        g_date_clear(&date, 1);
+        g_date_set_dmy(&date, day, (GDateMonth)month, year);
+        sessions.push_back({(int)g_date_get_julian(&date), std::string(phase_name) == settings[FOCUS].key, result, seconds});
+    }
+    g_strfreev(lines);
+    return sessions;
 }
 
 static std::string format_duration(int seconds) {
@@ -702,40 +756,21 @@ static std::string format_duration(int seconds) {
 
 static void update_stats() {
     int totals[STAT_COUNT][PERIOD_COUNT] = {};
-    GDate today, date;
+    GDate today;
     g_date_clear(&today, 1);
-    g_date_clear(&date, 1);
     g_date_set_time_t(&today, time(nullptr));
-
-    std::string lines;
-    gchar *saved = nullptr;
-    if (g_file_get_contents(stats_path().c_str(), &saved, nullptr, nullptr))
-        lines = saved;
-    g_free(saved);
-    lines += unsaved_stats;
-
-    gchar **split = g_strsplit(lines.c_str(), "\n", -1);
-    for (gchar **line = split; *line; line++) {
-        int year, month, day, seconds;
-        char phase_name[16], result[16];
-        if (sscanf(*line, "%d-%d-%d %*d:%*d,%15[^,],%15[^,],%d", &year, &month, &day, phase_name, result,
-                   &seconds) != 6 ||
-            !g_date_valid_dmy(day, (GDateMonth)month, year))
-            continue;  // the heading, or a damaged line
-        g_date_set_dmy(&date, day, (GDateMonth)month, year);
-        int days_ago = g_date_days_between(&date, &today);
-        bool focus = std::string(phase_name) == settings[FOCUS].key;
+    for (const Session &s : read_sessions()) {
+        int days_ago = (int)g_date_get_julian(&today) - s.day;
         for (int i = 0; i < PERIOD_COUNT; i++) {
             if (days_ago < kPeriods[i].newest || days_ago > kPeriods[i].oldest)
                 continue;
-            totals[focus ? STAT_FOCUS_TIME : STAT_BREAK_TIME][i] += seconds;
-            if (focus && std::string(result) == "completed")
+            totals[s.focus ? STAT_FOCUS_TIME : STAT_BREAK_TIME][i] += s.seconds;
+            if (s.focus && s.result == "completed")
                 totals[STAT_COMPLETED][i]++;
-            if (focus && std::string(result) == "skipped")
+            if (s.focus && s.result == "skipped")
                 totals[STAT_SKIPPED][i]++;
         }
     }
-    g_strfreev(split);
 
     for (int stat = 0; stat < STAT_COUNT; stat++) {
         for (int i = 0; i < PERIOD_COUNT; i++) {
@@ -768,6 +803,729 @@ static GtkWidget *make_stats_page() {
     gtk_box_pack_start(GTK_BOX(content), make_label("Pomodoro stats", 64), FALSE, FALSE, 10);
     gtk_box_pack_start(GTK_BOX(content), table, TRUE, TRUE, 0);
     return add_corner_button(content, make_corner_button("Back", G_CALLBACK(on_stats_back_clicked)));
+}
+
+// ---------------------------------------------------------------- habits
+
+enum { HABIT_TICK, HABIT_NUMBER, HABIT_POMODORO, HABIT_TYPES };
+enum { HABIT_SECTIONS = 3 };
+
+static const char *const kHabitTypes[] = {"Tick", "Number", "Pomodoro"};
+static const char *const kHabitSections[] = {"Top", "Middle", "Bottom"};
+static const int kMaxShownHabits = 10;
+static const int kMaxHabitName = 24;
+static const int kGridDays = 16;
+static const int kDayWidth = 75;
+static const int kHabitNameWidth = kTextWidth - kGridDays * kDayWidth;
+
+struct Habit {
+    int id;  // stays the same when the habit is renamed
+    int type;
+    int section;
+    bool hidden;
+    std::string name;
+};
+
+static std::vector<Habit> habits;  // hidden ones last, otherwise in the order they are shown
+static std::map<std::pair<int, int>, std::string> habit_entries;  // (habit id, day) to value
+
+// Every change is added as a line, and the last line for a habit and day counts.
+static Journal habit_journal = {"habit-log.csv", "date,id,habit,value\n", ""};
+
+static int day_number(const GDate &date) {
+    return g_date_get_julian(&date);
+}
+
+static int today_number() {
+    GDate today;
+    g_date_clear(&today, 1);
+    g_date_set_time_t(&today, time(nullptr));
+    return day_number(today);
+}
+
+static int find_name(const char *const *names, int count, const char *name) {
+    for (int i = 0; i < count; i++)
+        if (g_ascii_strcasecmp(names[i], name) == 0)
+            return i;
+    return 0;
+}
+
+static void sort_habits() {
+    std::stable_sort(habits.begin(), habits.end(), [](const Habit &a, const Habit &b) {
+        return a.hidden != b.hidden ? b.hidden : a.section < b.section;
+    });
+}
+
+static int shown_habit_count() {
+    return std::count_if(habits.begin(), habits.end(), [](const Habit &h) { return !h.hidden; });
+}
+
+// Lines of habits.csv are: id,type,section,shown or hidden,name
+static void load_habits() {
+    gchar *saved = nullptr;
+    if (g_file_get_contents(data_path("habits.csv").c_str(), &saved, nullptr, nullptr)) {
+        gchar **lines = g_strsplit(saved, "\n", -1);
+        for (gchar **line = lines; *line; line++) {
+            gchar **fields = g_strsplit(g_strchomp(*line), ",", 5);
+            if (g_strv_length(fields) == 5 && atoi(fields[0]) > 0 && fields[4][0] &&
+                g_utf8_validate(fields[4], -1, nullptr))
+                habits.push_back({atoi(fields[0]), find_name(kHabitTypes, HABIT_TYPES, fields[1]),
+                                  find_name(kHabitSections, HABIT_SECTIONS, fields[2]),
+                                  shown_habit_count() >= kMaxShownHabits || strcmp(fields[3], "hidden") == 0,
+                                  fields[4]});
+            g_strfreev(fields);
+        }
+        g_strfreev(lines);
+    }
+    g_free(saved);
+    sort_habits();
+
+    gchar **lines = g_strsplit(read_journal(habit_journal).c_str(), "\n", -1);
+    for (gchar **line = lines; *line; line++) {
+        int year, month, day, id, name_start = 0;
+        const char *value = strrchr(g_strchomp(*line), ',');
+        if (sscanf(*line, "%d-%d-%d,%d,%n", &year, &month, &day, &id, &name_start) != 4 || name_start == 0 ||
+            value < *line + name_start || !g_date_valid_dmy(day, (GDateMonth)month, year) ||
+            !g_utf8_validate(value, -1, nullptr))
+            continue;  // the heading, or a damaged line
+        GDate date;
+        g_date_clear(&date, 1);
+        g_date_set_dmy(&date, day, (GDateMonth)month, year);
+        habit_entries[{id, day_number(date)}] = value + 1;
+    }
+    g_strfreev(lines);
+}
+
+static void save_habits() {
+    std::string text = "id,type,section,shown,name\n";
+    for (const Habit &h : habits)
+        text += std::to_string(h.id) + "," + kHabitTypes[h.type] + "," + kHabitSections[h.section] + "," +
+                (h.hidden ? "hidden" : "shown") + "," + h.name + "\n";
+    GError *error = nullptr;
+    if (!g_file_set_contents(data_path("habits.csv").c_str(), text.c_str(), -1, &error)) {
+        g_printerr("Could not save habits: %s\n", error->message);
+        g_error_free(error);
+    }
+}
+
+static std::string get_entry(const Habit &habit, int day) {
+    auto entry = habit_entries.find({habit.id, day});
+    return entry == habit_entries.end() ? "" : entry->second;
+}
+
+static void set_entry(const Habit &habit, int day, const std::string &value) {
+    if (value == get_entry(habit, day))
+        return;
+    habit_entries[{habit.id, day}] = value;
+    GDate date;
+    g_date_clear(&date, 1);
+    g_date_set_julian(&date, day);
+    char text[16];
+    g_date_strftime(text, sizeof(text), "%Y-%m-%d", &date);
+    habit_journal.unsaved += std::string(text) + "," + std::to_string(habit.id) + "," + habit.name + "," + value + "\n";
+    write_journal(habit_journal);
+}
+
+// Focus minutes per day, from the Pomodoro history
+static std::map<int, int> focus_minutes() {
+    std::map<int, int> minutes;
+    for (const Session &s : read_sessions())
+        if (s.focus)
+            minutes[s.day] += s.seconds;
+    for (auto &day : minutes)
+        day.second /= 60;
+    return minutes;
+}
+
+// What a Pomodoro habit shows on a day without an entry
+static std::string default_minutes(const std::map<int, int> &minutes, int day) {
+    auto found = minutes.find(day);
+    return found == minutes.end() || found->second == 0 ? "" : std::to_string(found->second);
+}
+
+// ---------------------------------------------------------------- habit grid
+
+struct HabitRow {
+    size_t habit;  // index into habits
+    GtkWidget *cells[kGridDays];
+};
+
+// Half months are counted as month * 2, plus 1 for the 16th onwards; months as in the calendar.
+static int shown_half = 0;
+static int current_half = 0;
+static int habits_day = 0;  // the day the grid was last drawn for
+static std::vector<HabitRow> habit_rows;
+static GtkWidget *habit_title = nullptr;
+static GtkWidget *habit_next_button = nullptr;
+static GtkWidget *habit_grid = nullptr;  // event box holding the table, which is rebuilt after editing
+static GtkWidget *habit_day_labels[kGridDays];
+
+static int first_shown_day() {
+    GDate date;
+    g_date_clear(&date, 1);
+    g_date_set_dmy(&date, shown_half % 2 ? 16 : 1, (GDateMonth)(shown_half / 2 % 12 + 1), shown_half / 24);
+    return day_number(date);
+}
+
+static int shown_day_count() {
+    if (shown_half % 2 == 0)
+        return 15;
+    return g_date_get_days_in_month((GDateMonth)(shown_half / 2 % 12 + 1), shown_half / 24) - 15;
+}
+
+static void update_habit_grid() {
+    habits_day = today_number();
+    int first = first_shown_day(), count = shown_day_count(), first_date = shown_half % 2 ? 16 : 1;
+    set_markup(habit_title, sized(month_name(shown_half / 2 % 12) + " " + std::to_string(shown_half / 24) + ", " +
+                                      std::to_string(first_date) + "\u2013" + std::to_string(first_date + count - 1),
+                                  56));
+    gtk_widget_set_sensitive(habit_next_button, shown_half < current_half);
+
+    if (habit_rows.empty())
+        return;
+    for (int i = 0; i < kGridDays; i++) {
+        std::string markup;
+        if (i < count) {
+            tm t = {};
+            t.tm_wday = (first + i) % 7;  // day 7 was a Sunday
+            std::string weekday = format_time("%a", t);
+            weekday.resize(g_utf8_next_char(weekday.c_str()) - weekday.c_str());
+            std::string date = std::to_string(first_date + i);
+            markup = sized(weekday, 30) + "\n";
+            if (first + i == habits_day)
+                markup += "<span background=\"black\" foreground=\"white\">" + sized(" " + date + " ", 36, "Sans Bold") +
+                          "</span>";
+            else
+                markup += sized(date, 36);
+        }
+        set_markup(habit_day_labels[i], markup);
+    }
+
+    std::map<int, int> minutes = focus_minutes();
+    for (const HabitRow &row : habit_rows) {
+        const Habit &habit = habits[row.habit];
+        for (int i = 0; i < kGridDays; i++) {
+            int day = first + i;
+            std::string markup;
+            if (i < count && day <= habits_day) {
+                std::string value = get_entry(habit, day);
+                bool typed = !value.empty();
+                if (!typed && habit.type == HABIT_POMODORO)
+                    value = default_minutes(minutes, day);
+                if (value.empty())
+                    markup = "<span foreground=\"#666666\">" + sized("\u00B7", 44, "Sans Bold") + "</span>";
+                else if (habit.type == HABIT_TICK)
+                    markup = sized("X", 44, "Sans Bold");
+                else
+                    markup = sized(value, value.size() > 3 ? 26 : 34, typed ? "Sans Bold" : "Sans");
+            }
+            set_markup(row.cells[i], markup);
+        }
+    }
+}
+
+static GtkWidget *make_coloured_box(const char *name) {
+    GtkWidget *box = gtk_event_box_new();
+    GdkColor colour;
+    gdk_color_parse(name, &colour);
+    gtk_widget_modify_bg(box, GTK_STATE_NORMAL, &colour);
+    return box;
+}
+
+// Call after habits were added, removed, renamed or moved.
+static void rebuild_habit_grid() {
+    if (GtkWidget *old = gtk_bin_get_child(GTK_BIN(habit_grid)))
+        gtk_widget_destroy(old);
+    habit_rows.clear();
+
+    if (shown_habit_count() == 0) {
+        gtk_container_add(GTK_CONTAINER(habit_grid), make_label("No habits yet. Tap Edit to add some.", 56));
+    } else {
+        GtkWidget *table = gtk_table_new(1, kGridDays + 1, FALSE);
+        for (int i = 0; i < kGridDays; i++) {
+            habit_day_labels[i] = gtk_label_new(nullptr);
+            gtk_label_set_justify(GTK_LABEL(habit_day_labels[i]), GTK_JUSTIFY_CENTER);
+            gtk_widget_set_size_request(habit_day_labels[i], kDayWidth, -1);
+            gtk_table_attach(GTK_TABLE(table), habit_day_labels[i], i + 1, i + 2, 0, 1, GTK_FILL, GTK_FILL, 0, 0);
+        }
+        int y = 1;
+        for (size_t h = 0; h < habits.size() && !habits[h].hidden; h++, y++) {
+            if (h > 0 && habits[h].section != habits[h - 1].section) {
+                GtkWidget *line = make_coloured_box("black");
+                gtk_widget_set_size_request(line, -1, 3);
+                gtk_table_attach(GTK_TABLE(table), line, 0, kGridDays + 1, y, y + 1, GTK_FILL, GTK_FILL, 0, 4);
+                y++;
+            }
+            GtkWidget *name = gtk_label_new(nullptr);
+            set_markup(name, sized(habits[h].name, fit(name, habits[h].name, 42, "Sans", kHabitNameWidth - 15)));
+            gtk_misc_set_alignment(GTK_MISC(name), 0.0f, 0.5f);
+            gtk_widget_set_size_request(name, kHabitNameWidth, -1);
+            GtkAttachOptions grow = (GtkAttachOptions)(GTK_EXPAND | GTK_FILL);
+            gtk_table_attach(GTK_TABLE(table), name, 0, 1, y, y + 1, GTK_FILL, grow, 0, 0);
+            HabitRow row;
+            row.habit = h;
+            for (int i = 0; i < kGridDays; i++) {
+                row.cells[i] = gtk_label_new(nullptr);
+                gtk_table_attach(GTK_TABLE(table), row.cells[i], i + 1, i + 2, y, y + 1, GTK_FILL, grow, 0, 0);
+            }
+            habit_rows.push_back(row);
+        }
+        gtk_container_add(GTK_CONTAINER(habit_grid), table);
+    }
+    gtk_widget_show_all(habit_grid);
+}
+
+// Redraws the grid when the day changes, and moves on with it if it shows the current half month.
+static void update_habits_day() {
+    if (today_number() == habits_day)
+        return;
+    time_t now = time(nullptr);
+    tm t = *localtime(&now);
+    int new_half = ((t.tm_year + 1900) * 12 + t.tm_mon) * 2 + (t.tm_mday > 15);
+    if (shown_half == current_half)
+        shown_half = new_half;
+    current_half = new_half;
+    update_habit_grid();
+}
+
+static void open_habits() {
+    shown_half = current_half;
+    update_habit_grid();
+}
+
+static void on_half_clicked(GtkWidget *, gpointer direction) {
+    shown_half = std::max(shown_half + GPOINTER_TO_INT(direction), kFirstYear * 24);
+    update_habit_grid();
+}
+
+static void open_number_page(size_t habit, int day);
+
+static gboolean on_habit_grid_tapped(GtkWidget *, GdkEventButton *event, gpointer) {
+    if (event->type != GDK_BUTTON_PRESS)  // a double tap also arrives as two single ones
+        return TRUE;
+    for (const HabitRow &row : habit_rows) {
+        for (int i = 0; i < shown_day_count(); i++) {
+            GtkAllocation cell;
+            gtk_widget_get_allocation(row.cells[i], &cell);
+            if (event->x < cell.x || event->x >= cell.x + cell.width || event->y < cell.y ||
+                event->y >= cell.y + cell.height)
+                continue;
+            int day = first_shown_day() + i;
+            if (day > habits_day)
+                return TRUE;
+            const Habit &habit = habits[row.habit];
+            if (habit.type == HABIT_TICK) {
+                set_entry(habit, day, get_entry(habit, day).empty() ? "1" : "");
+                update_habit_grid();
+            } else {
+                open_number_page(row.habit, day);
+            }
+            return TRUE;
+        }
+    }
+    return TRUE;
+}
+
+static void open_habit_list();
+
+static void on_edit_habits_clicked(GtkWidget *, gpointer) {
+    open_habit_list();
+}
+
+static GtkWidget *make_habits_page() {
+    habit_title = gtk_label_new(nullptr);
+    GtkWidget *previous = make_button("", G_CALLBACK(on_half_clicked), GINT_TO_POINTER(-1));
+    habit_next_button = make_button("", G_CALLBACK(on_half_clicked), GINT_TO_POINTER(1));
+    set_button_text(previous, "\u2039", "Sans", 72);
+    set_button_text(habit_next_button, "\u203A", "Sans", 72);
+    GtkWidget *heading = gtk_hbox_new(FALSE, 20);
+    for (GtkWidget *button : {previous, habit_next_button})
+        gtk_widget_set_size_request(button, 180, 100);
+    gtk_box_pack_start(GTK_BOX(heading), previous, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(heading), habit_title, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(heading), habit_next_button, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(heading), make_corner_button("Edit", G_CALLBACK(on_edit_habits_clicked)), FALSE, FALSE, 0);
+
+    habit_grid = make_coloured_box("white");
+    g_signal_connect(habit_grid, "button-press-event", G_CALLBACK(on_habit_grid_tapped), nullptr);
+    rebuild_habit_grid();
+
+    GtkWidget *page = gtk_vbox_new(FALSE, 10);
+    gtk_box_pack_start(GTK_BOX(page), heading, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), habit_grid, TRUE, TRUE, 0);
+    return page;
+}
+
+// ---------------------------------------------------------------- number entry for a habit
+
+static GtkWidget *number_title = nullptr;
+static GtkWidget *number_label = nullptr;
+static size_t number_habit = 0;
+static int number_day = 0;
+static std::string number_text;
+static bool number_changed = false;  // until then the first digit replaces what is shown
+
+static void close_habit_page(GtkWidget *, gpointer) {
+    update_habit_grid();
+    show_page(PAGE_HABITS);
+}
+
+static void show_number() {
+    set_markup(number_label, sized(number_text.empty() ? "\u2013" : number_text, 150, "Sans Bold"));
+}
+
+static void open_number_page(size_t habit, int day) {
+    number_habit = habit;
+    number_day = day;
+    number_changed = false;
+    number_text = get_entry(habits[habit], day);
+    if (number_text.empty() && habits[habit].type == HABIT_POMODORO)
+        number_text = default_minutes(focus_minutes(), day);
+
+    GDate date;
+    g_date_clear(&date, 1);
+    g_date_set_julian(&date, day);
+    std::string title = habits[habit].name + ", " + std::to_string(g_date_get_day(&date)) + " " +
+                        month_name(g_date_get_month(&date) - 1);
+    set_markup(number_title, sized(title, fit(number_title, title, 60, "Sans", kTextWidth - 400)));
+    show_number();
+    show_page(PAGE_HABIT_NUMBER);
+}
+
+static void on_digit_clicked(GtkWidget *, gpointer digit) {
+    if (!number_changed || number_text == "0")
+        number_text.clear();
+    number_changed = true;
+    if (number_text.size() < 4)
+        number_text += std::to_string(GPOINTER_TO_INT(digit));
+    show_number();
+}
+
+static void on_number_clear_clicked(GtkWidget *, gpointer) {
+    number_text.clear();
+    number_changed = true;
+    show_number();
+}
+
+static void on_number_save_clicked(GtkWidget *, gpointer) {
+    if (number_changed)
+        set_entry(habits[number_habit], number_day, number_text);
+    close_habit_page(nullptr, nullptr);
+}
+
+static GtkWidget *make_number_page() {
+    number_title = gtk_label_new(nullptr);
+    number_label = gtk_label_new(nullptr);
+    GtkWidget *keys = gtk_table_new(4, 3, TRUE);
+    gtk_table_set_row_spacings(GTK_TABLE(keys), 15);
+    gtk_table_set_col_spacings(GTK_TABLE(keys), 15);
+    for (int i = 0; i < 12; i++) {
+        GtkWidget *key;
+        if (i == 9)
+            key = make_button("Clear", G_CALLBACK(on_number_clear_clicked), nullptr);
+        else if (i == 11)
+            key = make_button("Save", G_CALLBACK(on_number_save_clicked), nullptr);
+        else {
+            int digit = i == 10 ? 0 : 7 - i / 3 * 3 + i % 3;
+            key = make_button(std::to_string(digit).c_str(), G_CALLBACK(on_digit_clicked), GINT_TO_POINTER(digit));
+        }
+        gtk_widget_set_size_request(key, 260, 115);
+        gtk_table_attach_defaults(GTK_TABLE(keys), key, i % 3, i % 3 + 1, i / 3, i / 3 + 1);
+    }
+    GtkWidget *centred = gtk_alignment_new(0.5f, 0.5f, 0, 0);
+    gtk_container_add(GTK_CONTAINER(centred), keys);
+
+    GtkWidget *content = gtk_vbox_new(FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(content), number_title, FALSE, FALSE, 15);
+    gtk_box_pack_start(GTK_BOX(content), number_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(content), centred, TRUE, TRUE, 0);
+    return add_corner_button(content, make_corner_button("Cancel", G_CALLBACK(close_habit_page)));
+}
+
+// ---------------------------------------------------------------- editing the list of habits
+
+static const int kListRows = 6;
+
+struct HabitListRow {
+    GtkWidget *box;
+    GtkWidget *name;
+    GtkWidget *type;
+    GtkWidget *section;
+    GtkWidget *up;
+    GtkWidget *down;
+};
+
+static HabitListRow list_rows[kListRows];
+static int list_page = 0;
+static GtkWidget *list_pager = nullptr;
+static GtkWidget *list_page_label = nullptr;
+static GtkWidget *add_habit_button = nullptr;
+
+static bool can_swap(int a, int b) {
+    return a >= 0 && b < (int)habits.size() && !habits[a].hidden && !habits[b].hidden &&
+           habits[a].section == habits[b].section;
+}
+
+static void update_habit_list() {
+    int page_count = std::max(1, ((int)habits.size() + kListRows - 1) / kListRows);
+    list_page = std::min(std::max(list_page, 0), page_count - 1);
+    for (int i = 0; i < kListRows; i++) {
+        const HabitListRow &row = list_rows[i];
+        int index = list_page * kListRows + i;
+        if (index >= (int)habits.size()) {
+            gtk_widget_hide(row.box);
+            continue;
+        }
+        const Habit &habit = habits[index];
+        std::string name = habit.name + (habit.hidden ? " (hidden)" : "");
+        std::string markup = sized(name, fit(row.name, name, 44, "Sans", 540));
+        set_markup(row.name, habit.hidden ? "<span foreground=\"#777777\">" + markup + "</span>" : markup);
+        set_button_text(row.type, kHabitTypes[habit.type], "Sans", kNavTextSize);
+        set_button_text(row.section, kHabitSections[habit.section], "Sans", kNavTextSize);
+        gtk_widget_set_sensitive(row.up, can_swap(index - 1, index));
+        gtk_widget_set_sensitive(row.down, can_swap(index, index + 1));
+        gtk_widget_show(row.box);
+    }
+    set_markup(list_page_label,
+               sized(std::to_string(list_page + 1) + " of " + std::to_string(page_count), kNavTextSize));
+    if (page_count > 1)
+        gtk_widget_show(list_pager);
+    else
+        gtk_widget_hide(list_pager);
+    gtk_widget_set_sensitive(add_habit_button, shown_habit_count() < kMaxShownHabits);
+}
+
+static void habits_changed() {
+    sort_habits();
+    save_habits();
+    rebuild_habit_grid();
+    update_habit_list();
+}
+
+static void open_habit_list() {
+    update_habit_list();
+    show_page(PAGE_HABIT_LIST);
+}
+
+static int clicked_habit(gpointer row) {
+    return list_page * kListRows + GPOINTER_TO_INT(row);
+}
+
+static void on_habit_type_clicked(GtkWidget *, gpointer row) {
+    Habit &habit = habits[clicked_habit(row)];
+    habit.type = (habit.type + 1) % HABIT_TYPES;
+    habits_changed();
+}
+
+static void on_habit_section_clicked(GtkWidget *, gpointer row) {
+    Habit &habit = habits[clicked_habit(row)];
+    habit.section = (habit.section + 1) % HABIT_SECTIONS;
+    habits_changed();
+}
+
+static void on_habit_up_clicked(GtkWidget *, gpointer row) {
+    int index = clicked_habit(row);
+    std::swap(habits[index - 1], habits[index]);
+    habits_changed();
+}
+
+static void on_habit_down_clicked(GtkWidget *, gpointer row) {
+    int index = clicked_habit(row);
+    std::swap(habits[index], habits[index + 1]);
+    habits_changed();
+}
+
+static void on_list_page_clicked(GtkWidget *, gpointer direction) {
+    list_page += GPOINTER_TO_INT(direction);
+    update_habit_list();
+}
+
+static void open_name_page(int habit);
+
+static void on_rename_clicked(GtkWidget *, gpointer row) {
+    open_name_page(clicked_habit(row));
+}
+
+static void on_add_habit_clicked(GtkWidget *, gpointer) {
+    open_name_page(-1);
+}
+
+static GtkWidget *add_list_button(GtkWidget *row, const char *text, int width, GCallback callback, int index) {
+    GtkWidget *button = make_button(text, callback, GINT_TO_POINTER(index));
+    set_button_text(button, text, "Sans", kNavTextSize);
+    gtk_widget_set_size_request(button, width, 100);
+    gtk_box_pack_start(GTK_BOX(row), button, FALSE, FALSE, 0);
+    return button;
+}
+
+static GtkWidget *make_habit_list_page() {
+    GtkWidget *heading = gtk_hbox_new(FALSE, 20);
+    GtkWidget *title = make_label("Edit habits", 60);
+    gtk_misc_set_alignment(GTK_MISC(title), 0.0f, 0.5f);
+    gtk_box_pack_start(GTK_BOX(heading), title, TRUE, TRUE, 0);
+    list_pager = gtk_hbox_new(FALSE, 20);
+    list_page_label = gtk_label_new(nullptr);
+    set_button_text(add_list_button(list_pager, "", 120, G_CALLBACK(on_list_page_clicked), -1), "\u2039", "Sans", 72);
+    gtk_box_pack_start(GTK_BOX(list_pager), list_page_label, FALSE, FALSE, 0);
+    set_button_text(add_list_button(list_pager, "", 120, G_CALLBACK(on_list_page_clicked), 1), "\u203A", "Sans", 72);
+    gtk_box_pack_start(GTK_BOX(heading), list_pager, FALSE, FALSE, 40);
+    add_habit_button = add_list_button(heading, "Add", 180, G_CALLBACK(on_add_habit_clicked), 0);
+    add_list_button(heading, "Done", 180, G_CALLBACK(close_habit_page), 0);
+
+    GtkWidget *page = gtk_vbox_new(FALSE, 15);
+    gtk_box_pack_start(GTK_BOX(page), heading, FALSE, FALSE, 0);
+    for (int i = 0; i < kListRows; i++) {
+        HabitListRow &row = list_rows[i];
+        row.box = gtk_hbox_new(FALSE, 15);
+        row.name = gtk_label_new(nullptr);
+        gtk_misc_set_alignment(GTK_MISC(row.name), 0.0f, 0.5f);
+        gtk_box_pack_start(GTK_BOX(row.box), row.name, TRUE, TRUE, 0);
+        row.type = add_list_button(row.box, "", 230, G_CALLBACK(on_habit_type_clicked), i);
+        row.section = add_list_button(row.box, "", 180, G_CALLBACK(on_habit_section_clicked), i);
+        row.up = add_list_button(row.box, "\u25B2", 120, G_CALLBACK(on_habit_up_clicked), i);
+        row.down = add_list_button(row.box, "\u25BC", 120, G_CALLBACK(on_habit_down_clicked), i);
+        add_list_button(row.box, "Rename", 210, G_CALLBACK(on_rename_clicked), i);
+        gtk_box_pack_start(GTK_BOX(page), row.box, FALSE, FALSE, 0);
+    }
+    return page;
+}
+
+// ---------------------------------------------------------------- naming a habit
+
+static const char *const kKeyRows[] = {"1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm/-"};
+
+static GtkWidget *name_label = nullptr;
+static GtkWidget *hide_button = nullptr;
+static std::vector<std::pair<GtkWidget *, char>> letter_keys;
+static int named_habit = -1;  // index into habits, or -1 for a new one
+static std::string name_text;
+static bool shift = true;
+
+static bool habit_has_entries(int id) {
+    for (const auto &entry : habit_entries)
+        if (entry.first.first == id && !entry.second.empty())
+            return true;
+    return false;
+}
+
+static void show_name() {
+    set_markup(name_label, sized(name_text + "_", fit(name_label, name_text + "_", 72, "Sans", kTextWidth - 420)));
+    for (const auto &key : letter_keys)
+        set_button_text(key.first, std::string(1, shift ? g_ascii_toupper(key.second) : key.second));
+}
+
+static void open_name_page(int habit) {
+    named_habit = habit;
+    name_text = habit < 0 ? "" : habits[habit].name;
+    shift = name_text.empty();
+    show_name();
+    if (habit < 0) {
+        gtk_widget_hide(hide_button);
+    } else {
+        bool hidden = habits[habit].hidden;
+        set_button_text(hide_button, hidden                                 ? "Show this habit"
+                                     : habit_has_entries(habits[habit].id) ? "Hide this habit"
+                                                                            : "Delete this habit",
+                        "Sans", kNavTextSize);
+        gtk_widget_set_sensitive(hide_button, !hidden || shown_habit_count() < kMaxShownHabits);
+        gtk_widget_show(hide_button);
+    }
+    show_page(PAGE_HABIT_NAME);
+}
+
+static void on_key_clicked(GtkWidget *, gpointer key) {
+    char c = GPOINTER_TO_INT(key);
+    if (g_utf8_strlen(name_text.c_str(), -1) >= kMaxHabitName || (c == ' ' && name_text.empty()))
+        return;
+    name_text += shift ? g_ascii_toupper(c) : c;
+    shift = c == ' ';  // each word starts with a capital
+    show_name();
+}
+
+static void on_shift_clicked(GtkWidget *, gpointer) {
+    shift = !shift;
+    show_name();
+}
+
+static void on_delete_clicked(GtkWidget *, gpointer) {
+    if (!name_text.empty())
+        name_text.resize(g_utf8_find_prev_char(name_text.c_str(), name_text.c_str() + name_text.size()) -
+                         name_text.c_str());
+    shift = name_text.empty() || name_text.back() == ' ';
+    show_name();
+}
+
+static void on_name_cancel_clicked(GtkWidget *, gpointer) {
+    open_habit_list();
+}
+
+static void on_name_save_clicked(GtkWidget *, gpointer) {
+    while (!name_text.empty() && name_text.back() == ' ')
+        name_text.pop_back();
+    if (name_text.empty())
+        return;
+    if (named_habit >= 0) {
+        habits[named_habit].name = name_text;
+    } else {
+        // Ids are never reused, so a new habit cannot pick up old entries
+        int id = 0;
+        for (const Habit &h : habits)
+            id = std::max(id, h.id);
+        for (const auto &entry : habit_entries)
+            id = std::max(id, entry.first.first);
+        habits.push_back({id + 1, HABIT_TICK, 0, false, name_text});
+    }
+    habits_changed();
+    open_habit_list();
+}
+
+static void on_hide_clicked(GtkWidget *, gpointer) {
+    Habit &habit = habits[named_habit];
+    if (habit.hidden || habit_has_entries(habit.id))
+        habit.hidden = !habit.hidden;
+    else
+        habits.erase(habits.begin() + named_habit);
+    habits_changed();
+    open_habit_list();
+}
+
+static GtkWidget *make_name_page() {
+    name_label = gtk_label_new(nullptr);
+    gtk_misc_set_alignment(GTK_MISC(name_label), 0.0f, 0.5f);
+    GtkWidget *heading = gtk_hbox_new(FALSE, 20);
+    gtk_box_pack_start(GTK_BOX(heading), name_label, TRUE, TRUE, 0);
+    add_list_button(heading, "Cancel", 180, G_CALLBACK(on_name_cancel_clicked), 0);
+    add_list_button(heading, "Save", 180, G_CALLBACK(on_name_save_clicked), 0);
+
+    GtkWidget *page = gtk_vbox_new(FALSE, 15);
+    gtk_box_pack_start(GTK_BOX(page), heading, FALSE, FALSE, 0);
+    for (const char *keys : kKeyRows) {
+        GtkWidget *row = gtk_hbox_new(TRUE, 12);
+        for (const char *key = keys; *key; key++) {
+            GtkWidget *button = make_button(std::string(1, *key).c_str(), G_CALLBACK(on_key_clicked), GINT_TO_POINTER(*key));
+            gtk_widget_set_size_request(button, 140, 110);
+            add_button(row, button);
+            if (g_ascii_isalpha(*key))
+                letter_keys.push_back({button, *key});
+        }
+        GtkWidget *centred = gtk_alignment_new(0.5f, 0.5f, 0, 0);
+        gtk_container_add(GTK_CONTAINER(centred), row);
+        gtk_box_pack_start(GTK_BOX(page), centred, FALSE, FALSE, 0);
+    }
+    GtkWidget *bottom = gtk_hbox_new(FALSE, 12);
+    add_list_button(bottom, "Shift", 220, G_CALLBACK(on_shift_clicked), 0);
+    GtkWidget *space = make_button("Space", G_CALLBACK(on_key_clicked), GINT_TO_POINTER((int)' '));
+    set_button_text(space, "Space", "Sans", kNavTextSize);
+    add_button(bottom, space);
+    add_list_button(bottom, "Delete", 220, G_CALLBACK(on_delete_clicked), 0);
+    gtk_box_pack_start(GTK_BOX(page), bottom, FALSE, FALSE, 0);
+
+    hide_button = make_button("", G_CALLBACK(on_hide_clicked), nullptr);
+    gtk_widget_set_size_request(hide_button, 420, 100);
+    GtkWidget *corner = gtk_alignment_new(1, 0.5f, 0, 0);
+    gtk_container_add(GTK_CONTAINER(corner), hide_button);
+    gtk_box_pack_end(GTK_BOX(page), corner, FALSE, FALSE, 0);
+    return page;
 }
 
 // ---------------------------------------------------------------- front light
@@ -901,7 +1659,13 @@ static GtkWidget *make_settings_column(const char *heading, int first, int last)
 static GtkWidget *make_settings_page() {
     GtkWidget *page = gtk_hbox_new(TRUE, 60);
     gtk_box_pack_start(GTK_BOX(page), make_settings_column("Clock", TIME_FORMAT, WEEK_START), TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(page), make_settings_column("Pomodoro", FOCUS, ROUNDS), TRUE, TRUE, 0);
+    GtkWidget *right = make_settings_column("Pomodoro", FOCUS, ROUNDS);
+    GtkWidget *exit_button = make_button("Exit", G_CALLBACK(gtk_main_quit), nullptr);
+    gtk_widget_set_size_request(exit_button, 480, 120);
+    GtkWidget *exit_row = gtk_hbox_new(FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(exit_row), exit_button, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(right), exit_row, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), right, TRUE, TRUE, 0);
     return page;
 }
 
@@ -915,6 +1679,7 @@ static gboolean on_tick(gpointer) {
         last_second = now;
         update_clock();
         update_calendar();
+        update_habits_day();
     }
     if (alert_active)
         update_alert();
@@ -928,6 +1693,7 @@ int main(int argc, char *argv[]) {
     if (argc > 1)
         settings_path = argv[1];
     load_settings();
+    load_habits();
 
     window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     // Read by the Kindle's window manager, see docs/awesome-window-manager.html
@@ -940,9 +1706,10 @@ int main(int argc, char *argv[]) {
     gtk_notebook_set_show_tabs(GTK_NOTEBOOK(pages), FALSE);
     gtk_notebook_set_show_border(GTK_NOTEBOOK(pages), FALSE);
     // Same order as the PAGE_ values
-    for (GtkWidget *page : {make_clock_page(), make_calendar_page(), make_timer_page(pomodoro),
-                            make_timer_page(stopwatch), make_settings_page(), make_split_page(),
-                            make_stats_page(), make_alert_page()})
+    for (GtkWidget *page : {make_clock_page(), make_calendar_page(), make_habits_page(),
+                            make_timer_page(pomodoro), make_timer_page(stopwatch), make_settings_page(),
+                            make_split_page(), make_stats_page(), make_number_page(), make_habit_list_page(),
+                            make_name_page(), make_alert_page()})
         gtk_notebook_append_page(GTK_NOTEBOOK(pages), page, nullptr);
 
     nav = gtk_hbox_new(TRUE, 10);
@@ -950,9 +1717,6 @@ int main(int argc, char *argv[]) {
         nav_buttons[i] = make_button(kPageNames[i], G_CALLBACK(on_nav_clicked), GINT_TO_POINTER(i));
         add_button(nav, nav_buttons[i]);
     }
-    GtkWidget *exit_button = make_button("Exit", G_CALLBACK(gtk_main_quit), nullptr);
-    set_button_text(exit_button, "Exit", "Sans", kNavTextSize);
-    add_button(nav, exit_button);
 
     GtkWidget *box = gtk_vbox_new(FALSE, 20);
     gtk_box_pack_start(GTK_BOX(box), pages, TRUE, TRUE, 0);
@@ -961,11 +1725,13 @@ int main(int argc, char *argv[]) {
 
     update_clock();
     update_calendar();
+    update_habits_day();
     gtk_widget_show_all(window);
     show_page(PAGE_CLOCK);
     g_timeout_add(200, on_tick, nullptr);
     gtk_main();
     record_session("stopped");
+    write_journal(habit_journal);
     restore_light();
     return 0;
 }
