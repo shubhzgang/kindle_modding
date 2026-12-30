@@ -633,10 +633,17 @@ static GtkWidget *make_timer_page(TimerPage &page) {
 
 // ---------------------------------------------------------------- statistics
 
-// One column per period; each covers this many days up to today
-static const char *const kPeriodNames[] = {"Today", "7 days", "30 days", "All time"};
-static const int kPeriodDays[] = {1, 7, 30, G_MAXINT};
-enum { PERIOD_COUNT = 4 };
+// One column per period, covering the days from newest to oldest, counted back from today
+struct Period {
+    const char *name;
+    int newest;
+    int oldest;
+};
+
+static const Period kPeriods[] = {
+    {"Today", 0, 0}, {"Yesterday", 1, 1}, {"7 days", 0, 6}, {"30 days", 0, 29}, {"All time", G_MININT, G_MAXINT},
+};
+enum { PERIOD_COUNT = G_N_ELEMENTS(kPeriods) };
 
 static const char *const kStatNames[] = {"Completed", "Skipped", "Focus time", "Break time"};
 enum { STAT_COMPLETED, STAT_SKIPPED, STAT_FOCUS_TIME, STAT_BREAK_TIME, STAT_COUNT };
@@ -719,7 +726,7 @@ static void update_stats() {
         int days_ago = g_date_days_between(&date, &today);
         bool focus = std::string(phase_name) == settings[FOCUS].key;
         for (int i = 0; i < PERIOD_COUNT; i++) {
-            if (days_ago >= kPeriodDays[i])
+            if (days_ago < kPeriods[i].newest || days_ago > kPeriods[i].oldest)
                 continue;
             totals[focus ? STAT_FOCUS_TIME : STAT_BREAK_TIME][i] += seconds;
             if (focus && std::string(result) == "completed")
@@ -735,7 +742,7 @@ static void update_stats() {
             int total = totals[stat][i];
             bool is_time = stat == STAT_FOCUS_TIME || stat == STAT_BREAK_TIME;
             set_markup(stat_labels[stat][i],
-                       sized(is_time ? format_duration(total) : std::to_string(total), 64, "Sans Bold"));
+                       sized(is_time ? format_duration(total) : std::to_string(total), 56, "Sans Bold"));
         }
     }
 }
@@ -747,7 +754,7 @@ static void on_stats_back_clicked(GtkWidget *, gpointer) {
 static GtkWidget *make_stats_page() {
     GtkWidget *table = gtk_table_new(STAT_COUNT + 1, PERIOD_COUNT + 1, TRUE);
     for (int i = 0; i < PERIOD_COUNT; i++)
-        gtk_table_attach_defaults(GTK_TABLE(table), make_label(kPeriodNames[i], 48), i + 1, i + 2, 0, 1);
+        gtk_table_attach_defaults(GTK_TABLE(table), make_label(kPeriods[i].name, 48), i + 1, i + 2, 0, 1);
     for (int stat = 0; stat < STAT_COUNT; stat++) {
         GtkWidget *name = make_label(kStatNames[stat], 48);
         gtk_misc_set_alignment(GTK_MISC(name), 0.0f, 0.5f);
