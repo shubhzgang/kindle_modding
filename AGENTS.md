@@ -48,7 +48,7 @@ should end with `Exit code: 0`.
 | `calculator-sdk/` | **Current calculator.** All code is in `src/main.cpp`. Supports `+ - = C Exit` |
 | `kindle-calculator/` | Older version, same code without the `Exit` button. Never built for the Kindle |
 | `kindle-quotes/` | GTK app; fetches a quote by running `curl` |
-| `kindle-clock/` | GTK desk clock, meant to stay on. Pomodoro timer and stopwatch are planned next, as extra notebook pages |
+| `kindle-clock/` | GTK desk clock with Pomodoro timer and stopwatch, meant to stay on. Laid out for the Kindle held sideways, right side down |
 | `koreader-calculator/` | KOReader plugin in Lua |
 | `helloworld/`, `gtk-helloworld/` | Minimal samples |
 | `standalone-calculator/`, `toolchain/` | Empty and untracked, though `docs/README.md` mentions the first |
@@ -104,9 +104,15 @@ Settings are in `usbnetlite/etc/config` on the Kindle; it holds a password, so d
   `kindle-clock/src/main.cpp` does.
 - `clock.sh` sets `preventScreenSaver` on `com.lab126.powerd` to 1 while the clock runs and back to
   0 on exit. If the script is killed the Kindle may stay awake; run the clock and exit it to reset.
+- Rotation: `O:R` in the window title turns the app sideways for a Kindle standing on its right side.
+  `O:L` is for standing on its left side (seen on the device; the comments in the firmware's
+  `lab126_orientation.lua` suggest the reverse). Without `O` an app is portrait only.
+- Front light: `lipc-get-prop` / `lipc-set-prop -i` on `com.lab126.powerd`, properties `flIntensity`,
+  `flMaxIntensity` and `flAuto`. The clock's alert changes it and then restores it.
 - To preview without the device: `kindle-sdk/cache/*/firmware_1/rootfs.img` is a full Kindle 5.16.3
   filesystem. Extract it with `debugfs rdump`, unsquash `usr/java/lib/fonts.sqsh` to
-  `usr/java/lib/fonts`, then chroot into it with a static `qemu-arm` under Xvfb at 1236x1648.
+  `usr/java/lib/fonts`, then chroot into it with a static `qemu-arm` under Xvfb at 1236x1648
+  (1648x1236 for sideways apps).
 - The window title `L:A_N:application_ID:org.kindlemodding.calculator_PC:T` is an instruction to
   the Kindle's window manager, not a label. Keep the format; see `docs/awesome-window-manager.html`.
 - Keep `-static-libstdc++`: the toolchain's libstdc++ is newer than the Kindle's.
