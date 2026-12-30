@@ -34,7 +34,7 @@ should end with `Exit code: 0`.
 | `calculator-sdk` | The live calculator. Identical to `calculator-sdk/builddir-kindlehf/calculator-sdk` |
 | `documents/calc-sdk.sh` | Its launcher. Identical to `calc-sdk.sh` in the repo root |
 | `kindle-quotes`, `documents/quotes.sh`, `quotes.log` | Daily quote app, same launch pattern. Binary matches the local build, launcher matches `quotes.sh` in the repo root |
-| `kindle-clock`, `documents/clock.sh`, `clock.log`, `kindle-clock.conf` | Clock app, same launch pattern. The `.conf` holds its saved settings |
+| `kindle-clock`, `documents/clock.sh`, `clock.log`, `kindle-clock.conf`, `pomodoro-stats.csv` | Clock app, same launch pattern. The `.conf` holds its saved settings, the `.csv` the user's Pomodoro history: do not overwrite or delete it |
 | `koreader/plugins/calculator.koplugin/` | KOReader version. Identical to `koreader-calculator/` |
 | `kindle-helloworld`, `random_number_display.sh` | Early tests |
 | `documents/calculator-sdk.elf`, `documents/helloworld.elf` | Unused copies of the binaries |

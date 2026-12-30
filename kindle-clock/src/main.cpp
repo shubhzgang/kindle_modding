@@ -1,12 +1,14 @@
 #include <gtk/gtk.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <string>
 #include <vector>
 
 // Usage: kindle-clock [settings-file]
+// Pomodoro statistics are kept in pomodoro-stats.csv next to the settings file.
 //
 // The Kindle has GTK 2.20 and glib 2.29, which are older than the SDK headers claim.
 // Sizes are in pixels, for the Paperwhite's screen held sideways (1648x1236).
@@ -146,7 +148,7 @@ static void add_button(GtkWidget *row, GtkWidget *button) {
 enum {
     PAGE_CLOCK, PAGE_CALENDAR, PAGE_POMODORO, PAGE_STOPWATCH, PAGE_SETTINGS,
     NAV_PAGES,  // the pages above have a button in the navigation bar
-    PAGE_SPLIT = NAV_PAGES, PAGE_ALERT
+    PAGE_SPLIT = NAV_PAGES, PAGE_STATS, PAGE_ALERT
 };
 
 static const char *const kPageNames[] = {"Clock", "Calendar", "Pomodoro", "Stopwatch", "Settings"};
@@ -170,8 +172,9 @@ static void show_page(int page) {
         return;
     }
     gtk_widget_show(nav);
+    int current = page == PAGE_STATS ? PAGE_POMODORO : page;
     for (int i = 0; i < NAV_PAGES; i++)
-        set_button_text(nav_buttons[i], kPageNames[i], i == page ? "Sans Bold" : "Sans", kNavTextSize);
+        set_button_text(nav_buttons[i], kPageNames[i], i == current ? "Sans Bold" : "Sans", kNavTextSize);
     update_clock();
     update_timers();
 }
@@ -180,6 +183,23 @@ static void on_nav_clicked(GtkWidget *, gpointer page) {
     if (GPOINTER_TO_INT(page) == PAGE_CALENDAR)
         open_calendar();
     show_page(GPOINTER_TO_INT(page));
+}
+
+static GtkWidget *make_corner_button(const char *text, GCallback callback) {
+    GtkWidget *button = make_button(text, callback, nullptr);
+    set_button_text(button, text, "Sans", kNavTextSize);
+    gtk_widget_set_size_request(button, 180, 100);
+    return button;
+}
+
+// Puts a button over the top right corner of the content, which has to be blank there.
+static GtkWidget *add_corner_button(GtkWidget *content, GtkWidget *button) {
+    GtkWidget *corner = gtk_alignment_new(1, 0, 0, 0);
+    gtk_container_add(GTK_CONTAINER(corner), button);
+    GtkWidget *page = gtk_table_new(1, 1, FALSE);
+    gtk_table_attach_defaults(GTK_TABLE(page), content, 0, 1, 0, 1);
+    gtk_table_attach_defaults(GTK_TABLE(page), corner, 0, 1, 0, 1);
+    return page;
 }
 
 // ---------------------------------------------------------------- clock
@@ -235,29 +255,15 @@ static void on_split_clicked(GtkWidget *, gpointer) {
     show_page(PAGE_CLOCK);
 }
 
-// Sits in the top right corner of both clock views.
-static GtkWidget *make_split_button(const char *text) {
-    GtkWidget *button = make_button(text, G_CALLBACK(on_split_clicked), nullptr);
-    set_button_text(button, text, "Sans", kNavTextSize);
-    gtk_widget_set_size_request(button, 180, 100);
-    return button;
-}
-
 static GtkWidget *make_clock_page() {
     time_label = gtk_label_new(nullptr);
     date_label = gtk_label_new(nullptr);
     GtkWidget *face = gtk_vbox_new(FALSE, 0);
     gtk_box_pack_start(GTK_BOX(face), time_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(face), date_label, FALSE, FALSE, 0);
-    // Both share one table cell: the button lies over the blank space above the digits
     GtkWidget *centred = gtk_alignment_new(0.5f, 0.5f, 0, 0);
     gtk_container_add(GTK_CONTAINER(centred), face);
-    GtkWidget *corner = gtk_alignment_new(1, 0, 0, 0);
-    gtk_container_add(GTK_CONTAINER(corner), make_split_button("Split"));
-    GtkWidget *page = gtk_table_new(1, 1, FALSE);
-    gtk_table_attach_defaults(GTK_TABLE(page), centred, 0, 1, 0, 1);
-    gtk_table_attach_defaults(GTK_TABLE(page), corner, 0, 1, 0, 1);
-    return page;
+    return add_corner_button(centred, make_corner_button("Split", G_CALLBACK(on_split_clicked)));
 }
 
 // ---------------------------------------------------------------- calendar
@@ -466,7 +472,7 @@ static GtkWidget *make_split_page() {
     split_month_label = gtk_label_new(nullptr);
     GtkWidget *heading = gtk_hbox_new(FALSE, 0);
     gtk_box_pack_start(GTK_BOX(heading), split_month_label, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(heading), make_split_button("Full"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(heading), make_corner_button("Full", G_CALLBACK(on_split_clicked)), FALSE, FALSE, 0);
     GtkWidget *right = gtk_vbox_new(FALSE, 10);
     gtk_box_pack_start(GTK_BOX(right), heading, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(right), make_month_grid(split_grid), TRUE, TRUE, 0);
@@ -514,6 +520,8 @@ static int round_number = 1;
 static int phase_seconds = 0;  // fixed once a phase starts, so changing settings cannot end it early
 
 static void start_alert();
+static void record_session(const char *result);
+static void update_stats();
 
 static void set_phase(int new_phase) {
     phase = new_phase;
@@ -553,6 +561,7 @@ static void update_timers() {
         set_phase(phase);  // not started yet, so pick up any change in settings
     double remaining = phase_seconds - timer.elapsed();
     if (timer.running && remaining <= 0) {
+        record_session("completed");
         next_phase();
         start_alert();
         return;
@@ -578,18 +587,25 @@ static void on_toggle_clicked(GtkWidget *, gpointer page) {
 }
 
 static void on_skip_clicked(GtkWidget *, gpointer) {
+    record_session("skipped");
     next_phase();
     update_timers();
 }
 
 static void on_reset_clicked(GtkWidget *, gpointer page) {
     if (page == &pomodoro) {
+        record_session("stopped");
         round_number = 1;
         set_phase(FOCUS);
     } else {
         stopwatch.timer.reset();
     }
     update_timers();
+}
+
+static void on_stats_clicked(GtkWidget *, gpointer) {
+    update_stats();
+    show_page(PAGE_STATS);
 }
 
 static GtkWidget *make_timer_page(TimerPage &page) {
@@ -610,7 +626,141 @@ static GtkWidget *make_timer_page(TimerPage &page) {
     GtkWidget *box = gtk_vbox_new(FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), face, TRUE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(box), buttons, FALSE, FALSE, 0);
+    if (&page == &pomodoro)
+        return add_corner_button(box, make_corner_button("Stats", G_CALLBACK(on_stats_clicked)));
     return box;
+}
+
+// ---------------------------------------------------------------- statistics
+
+// One column per period; each covers this many days up to today
+static const char *const kPeriodNames[] = {"Today", "7 days", "30 days", "All time"};
+static const int kPeriodDays[] = {1, 7, 30, G_MAXINT};
+enum { PERIOD_COUNT = 4 };
+
+static const char *const kStatNames[] = {"Completed", "Skipped", "Focus time", "Break time"};
+enum { STAT_COMPLETED, STAT_SKIPPED, STAT_FOCUS_TIME, STAT_BREAK_TIME, STAT_COUNT };
+
+static GtkWidget *stat_labels[STAT_COUNT][PERIOD_COUNT];
+
+// Lines not written yet. Writing can fail, e.g. while the Kindle is connected as a USB drive,
+// so they are kept here and tried again with the next one.
+static std::string unsaved_stats;
+
+static std::string stats_path() {
+    gchar *directory = g_path_get_dirname(settings_path);
+    std::string path = std::string(directory) + "/pomodoro-stats.csv";
+    g_free(directory);
+    return path;
+}
+
+static void save_stats() {
+    std::string path = stats_path();
+    bool is_new = !g_file_test(path.c_str(), G_FILE_TEST_EXISTS);
+    FILE *file = fopen(path.c_str(), "a");
+    if (!file) {
+        g_printerr("Could not save statistics to %s\n", path.c_str());
+        return;
+    }
+    if (is_new)
+        fputs("ended,phase,result,seconds\n", file);
+    fputs(unsaved_stats.c_str(), file);
+    if (fclose(file) == 0)
+        unsaved_stats.clear();
+}
+
+// Call before the Pomodoro timer is reset. Does nothing if the phase was never started.
+static void record_session(const char *result) {
+    int seconds = std::min((int)pomodoro.timer.elapsed(), phase_seconds);
+    if (seconds > 0) {
+        time_t now = time(nullptr);
+        unsaved_stats += format_time("%Y-%m-%d %H:%M", *localtime(&now)) + "," + settings[phase].key + "," +
+                         result + "," + std::to_string(seconds) + "\n";
+    }
+    if (!unsaved_stats.empty())
+        save_stats();
+}
+
+static std::string format_duration(int seconds) {
+    char text[32];
+    int minutes = seconds / 60;
+    if (minutes >= 100 * 60)  // leave out the minutes to fit the column
+        g_snprintf(text, sizeof(text), "%dh", minutes / 60);
+    else if (minutes >= 60)
+        g_snprintf(text, sizeof(text), "%dh %02dm", minutes / 60, minutes % 60);
+    else
+        g_snprintf(text, sizeof(text), "%dm", minutes);
+    return text;
+}
+
+static void update_stats() {
+    int totals[STAT_COUNT][PERIOD_COUNT] = {};
+    GDate today, date;
+    g_date_clear(&today, 1);
+    g_date_clear(&date, 1);
+    g_date_set_time_t(&today, time(nullptr));
+
+    std::string lines;
+    gchar *saved = nullptr;
+    if (g_file_get_contents(stats_path().c_str(), &saved, nullptr, nullptr))
+        lines = saved;
+    g_free(saved);
+    lines += unsaved_stats;
+
+    gchar **split = g_strsplit(lines.c_str(), "\n", -1);
+    for (gchar **line = split; *line; line++) {
+        int year, month, day, seconds;
+        char phase_name[16], result[16];
+        if (sscanf(*line, "%d-%d-%d %*d:%*d,%15[^,],%15[^,],%d", &year, &month, &day, phase_name, result,
+                   &seconds) != 6 ||
+            !g_date_valid_dmy(day, (GDateMonth)month, year))
+            continue;  // the heading, or a damaged line
+        g_date_set_dmy(&date, day, (GDateMonth)month, year);
+        int days_ago = g_date_days_between(&date, &today);
+        bool focus = std::string(phase_name) == settings[FOCUS].key;
+        for (int i = 0; i < PERIOD_COUNT; i++) {
+            if (days_ago >= kPeriodDays[i])
+                continue;
+            totals[focus ? STAT_FOCUS_TIME : STAT_BREAK_TIME][i] += seconds;
+            if (focus && std::string(result) == "completed")
+                totals[STAT_COMPLETED][i]++;
+            if (focus && std::string(result) == "skipped")
+                totals[STAT_SKIPPED][i]++;
+        }
+    }
+    g_strfreev(split);
+
+    for (int stat = 0; stat < STAT_COUNT; stat++) {
+        for (int i = 0; i < PERIOD_COUNT; i++) {
+            int total = totals[stat][i];
+            bool is_time = stat == STAT_FOCUS_TIME || stat == STAT_BREAK_TIME;
+            set_markup(stat_labels[stat][i],
+                       sized(is_time ? format_duration(total) : std::to_string(total), 64, "Sans Bold"));
+        }
+    }
+}
+
+static void on_stats_back_clicked(GtkWidget *, gpointer) {
+    show_page(PAGE_POMODORO);
+}
+
+static GtkWidget *make_stats_page() {
+    GtkWidget *table = gtk_table_new(STAT_COUNT + 1, PERIOD_COUNT + 1, TRUE);
+    for (int i = 0; i < PERIOD_COUNT; i++)
+        gtk_table_attach_defaults(GTK_TABLE(table), make_label(kPeriodNames[i], 48), i + 1, i + 2, 0, 1);
+    for (int stat = 0; stat < STAT_COUNT; stat++) {
+        GtkWidget *name = make_label(kStatNames[stat], 48);
+        gtk_misc_set_alignment(GTK_MISC(name), 0.0f, 0.5f);
+        gtk_table_attach_defaults(GTK_TABLE(table), name, 0, 1, stat + 1, stat + 2);
+        for (int i = 0; i < PERIOD_COUNT; i++) {
+            stat_labels[stat][i] = gtk_label_new(nullptr);
+            gtk_table_attach_defaults(GTK_TABLE(table), stat_labels[stat][i], i + 1, i + 2, stat + 1, stat + 2);
+        }
+    }
+    GtkWidget *content = gtk_vbox_new(FALSE, 20);
+    gtk_box_pack_start(GTK_BOX(content), make_label("Pomodoro stats", 64), FALSE, FALSE, 10);
+    gtk_box_pack_start(GTK_BOX(content), table, TRUE, TRUE, 0);
+    return add_corner_button(content, make_corner_button("Back", G_CALLBACK(on_stats_back_clicked)));
 }
 
 // ---------------------------------------------------------------- front light
@@ -785,7 +935,7 @@ int main(int argc, char *argv[]) {
     // Same order as the PAGE_ values
     for (GtkWidget *page : {make_clock_page(), make_calendar_page(), make_timer_page(pomodoro),
                             make_timer_page(stopwatch), make_settings_page(), make_split_page(),
-                            make_alert_page()})
+                            make_stats_page(), make_alert_page()})
         gtk_notebook_append_page(GTK_NOTEBOOK(pages), page, nullptr);
 
     nav = gtk_hbox_new(TRUE, 10);
@@ -808,6 +958,7 @@ int main(int argc, char *argv[]) {
     show_page(PAGE_CLOCK);
     g_timeout_add(200, on_tick, nullptr);
     gtk_main();
+    record_session("stopped");
     restore_light();
     return 0;
 }
