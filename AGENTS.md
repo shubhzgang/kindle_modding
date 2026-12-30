@@ -21,7 +21,7 @@ test-building the calculator. Items marked (untested) were not.
 2. `documents/calc-sdk.sh` runs `/mnt/us/calculator-sdk` in the foreground on `DISPLAY=:0`.
 3. The binary uses the Kindle's own GTK2. Its `Exit` button ends it.
 
-The repo copies of the launchers are `calc-sdk.sh` and `quotes.sh` in the root. If you edit one,
+The repo copies of the launchers are `calc-sdk.sh`, `quotes.sh` and `clock.sh` in the root. If you edit one,
 copy it to `documents/` on the Kindle.
 
 To debug a launch, read `calc-sdk.log` in the drive root. It is overwritten on every launch and
@@ -34,6 +34,7 @@ should end with `Exit code: 0`.
 | `calculator-sdk` | The live calculator. Identical to `calculator-sdk/builddir-kindlehf/calculator-sdk` |
 | `documents/calc-sdk.sh` | Its launcher. Identical to `calc-sdk.sh` in the repo root |
 | `kindle-quotes`, `documents/quotes.sh`, `quotes.log` | Daily quote app, same launch pattern. Binary matches the local build, launcher matches `quotes.sh` in the repo root |
+| `kindle-clock`, `documents/clock.sh`, `clock.log`, `kindle-clock.conf` | Clock app, same launch pattern. The `.conf` holds its saved settings |
 | `koreader/plugins/calculator.koplugin/` | KOReader version. Identical to `koreader-calculator/` |
 | `kindle-helloworld`, `random_number_display.sh` | Early tests |
 | `documents/calculator-sdk.elf`, `documents/helloworld.elf` | Unused copies of the binaries |
@@ -47,6 +48,7 @@ should end with `Exit code: 0`.
 | `calculator-sdk/` | **Current calculator.** All code is in `src/main.cpp`. Supports `+ - = C Exit` |
 | `kindle-calculator/` | Older version, same code without the `Exit` button. Never built for the Kindle |
 | `kindle-quotes/` | GTK app; fetches a quote by running `curl` |
+| `kindle-clock/` | GTK desk clock, meant to stay on. Pomodoro timer and stopwatch are planned next, as extra notebook pages |
 | `koreader-calculator/` | KOReader plugin in Lua |
 | `helloworld/`, `gtk-helloworld/` | Minimal samples |
 | `standalone-calculator/`, `toolchain/` | Empty and untracked, though `docs/README.md` mentions the first |
@@ -96,6 +98,15 @@ Settings are in `usbnetlite/etc/config` on the Kindle; it holds a password, so d
 - The Kindle build is GTK2 and the PC build is GTK3. Code must compile on both (see `make_hbox` and
   `make_vbox`). The larger fonts are inside `#if GTK_MAJOR_VERSION >= 3`, so they do **not** apply
   on the Kindle, and the PC build is not a reliable preview of its look.
+- The Kindle really has GTK 2.20 and glib 2.29. The SDK headers and `.pc` files claim newer versions,
+  so a newer function can compile and then fail at link time.
+- For text sizes that work on both GTK versions, use Pango markup with pixel sizes, as
+  `kindle-clock/src/main.cpp` does.
+- `clock.sh` sets `preventScreenSaver` on `com.lab126.powerd` to 1 while the clock runs and back to
+  0 on exit. If the script is killed the Kindle may stay awake; run the clock and exit it to reset.
+- To preview without the device: `kindle-sdk/cache/*/firmware_1/rootfs.img` is a full Kindle 5.16.3
+  filesystem. Extract it with `debugfs rdump`, unsquash `usr/java/lib/fonts.sqsh` to
+  `usr/java/lib/fonts`, then chroot into it with a static `qemu-arm` under Xvfb at 1236x1648.
 - The window title `L:A_N:application_ID:org.kindlemodding.calculator_PC:T` is an instruction to
   the Kindle's window manager, not a label. Keep the format; see `docs/awesome-window-manager.html`.
 - Keep `-static-libstdc++`: the toolchain's libstdc++ is newer than the Kindle's.
